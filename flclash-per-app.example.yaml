@@ -1,0 +1,109 @@
+# 分应用代理配置示例 (请复制为 flclash-per-app.yaml 并填入你自己的节点信息)
+# 仅下方 APP_PROXY_START ~ APP_PROXY_END 之间的应用走代理，其余所有应用直连 (DIRECT)
+# 使用前提: FlClash 主开关打开；开启「虚拟网卡 (TUN)」；关闭「系统代理」；出站模式选「规则 (Rule)」
+
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+find-process-mode: always
+keep-alive-interval: 30
+external-controller: 127.0.0.1:9090
+secret: ""
+
+tun:
+  enable: true
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  dns-hijack:
+    - any:53
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "+.local"
+    - "*.localhost"
+    - "*.msftconnecttest.com"
+    - "*.msftncsi.com"
+    - "msftconnecttest.com"
+    - "msftncsi.com"
+    - "time.*.com"
+    - "+.pool.ntp.org"
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  direct-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - "https://8.8.8.8/dns-query#Proxy"
+    - "https://1.1.1.1/dns-query#Proxy"
+
+proxies:
+  - name: "Node-Primary"
+    type: vless
+    server: example.com
+    port: 443
+    uuid: YOUR_UUID
+    network: tcp
+    udp: true
+    tls: true
+    flow: xtls-rprx-vision
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: YOUR_REALITY_PUBLIC_KEY
+      short-id: "YOUR_SHORT_ID"
+
+  - name: "Node-Backup-SS"
+    type: ss
+    server: example.com
+    port: 8443
+    cipher: 2022-blake3-aes-128-gcm
+    password: "YOUR_PASSWORD"
+    udp: false
+
+proxy-groups:
+  - name: "Fallback"
+    type: fallback
+    url: "https://cp.cloudflare.com/generate_204"
+    interval: 180
+    timeout: 3000
+    max-failed-times: 2
+    lazy: false
+    proxies:
+      - Node-Primary
+      - Node-Backup-SS
+
+  - name: "Proxy"
+    type: select
+    proxies:
+      - Fallback
+      - Node-Primary
+      - Node-Backup-SS
+      - DIRECT
+
+rules:
+  # 防回环保护: 代理内核进程强制直连
+  - PROCESS-NAME,FlClash.exe,Proxy
+  - PROCESS-NAME,FlClashCore.exe,DIRECT
+  - PROCESS-NAME,FlClashHelperService.exe,DIRECT
+  # 屏蔽 HTTP/3 (QUIC UDP/443)，避免部分应用在 TCP 隧道下卡顿
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+  - GEOIP,LAN,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  # --- APP_PROXY_START ---
+  - PROCESS-NAME,chrome.exe,Proxy
+  # --- APP_PROXY_END ---
+  - MATCH,DIRECT

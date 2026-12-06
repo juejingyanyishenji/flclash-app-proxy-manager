@@ -1,0 +1,30 @@
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller build artifacts & binaries
+build/
+dist/
+*.spec
+*.exe
+
+# Backups & temporary files
+*.bak
+*.log
+*.tmp
+
+# Local user settings & real proxy configs (contain personal IPs/keys)
+app_proxy_settings.json
+flclash-per-app.yaml
+flclash-hy2-per-app.yaml
+flclash-native-per-app.yaml
+proxy-apps.yaml
+*.zip
+
+# Root/temporary screenshots (keep README screenshots under docs/)
+*.png
+*.jpg
+*.jpeg
+!docs/*.png
+!docs/*.jpg
