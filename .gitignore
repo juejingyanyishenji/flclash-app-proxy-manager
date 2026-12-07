@@ -11,6 +11,9 @@ dist/
 
 # Backups & temporary files
 *.bak
+*.bak-*
+*.appproxy.bak-*
+backups/
 *.log
 *.tmp
 

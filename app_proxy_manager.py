@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 import tkinter as tk
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +38,7 @@ import win32con
 import win32gui
 import win32ui
 
+APP_VERSION = "v1.1.0"
 BASE_DIR = (
     Path(sys.executable).resolve().parent
     if getattr(sys, "frozen", False)
@@ -46,6 +48,7 @@ RULES_FILE = BASE_DIR / "proxy-apps.yaml"
 PER_APP_CONFIG_FILE = BASE_DIR / "flclash-per-app.yaml"
 LEGACY_PER_APP_CONFIG_FILE = BASE_DIR / "flclash-hy2-per-app.yaml"
 SETTINGS_FILE = BASE_DIR / "app_proxy_settings.json"
+BACKUPS_DIR = BASE_DIR / "backups"
 DEFAULT_API_URL = "http://127.0.0.1:9090"
 PROVIDER_NAME = "proxy-apps"
 
@@ -64,11 +67,30 @@ PROXY_SELF_EXES = {
 }
 
 
-def resolve_per_app_config_file() -> Path:
-    """优先使用三通道 flclash-per-app.yaml，兼容旧目录中的 flclash-hy2-per-app.yaml。"""
+def resolve_per_app_config_file(custom_path: str = "") -> Path:
+    """解析主配置文件路径：若用户手动指定 main_config_path 则优先使用，否则沿用 v1.0.0 默认解析。"""
+    raw = (custom_path or "").strip()
+    if raw:
+        p = Path(raw)
+        if not p.is_absolute():
+            p = BASE_DIR / p
+        return p
     if PER_APP_CONFIG_FILE.exists() or not LEGACY_PER_APP_CONFIG_FILE.exists():
         return PER_APP_CONFIG_FILE
     return LEGACY_PER_APP_CONFIG_FILE
+
+
+def discover_local_config_candidates() -> list[str]:
+    """发现程序目录下可供选择的本地 YAML 主配置文件（排除 proxy-apps.yaml 与备份文件）。"""
+    candidates: list[str] = []
+    if not BASE_DIR.is_dir():
+        return candidates
+    for p in sorted(BASE_DIR.glob("*.yaml"), key=lambda x: x.name.lower()):
+        low = p.name.lower()
+        if low == RULES_FILE.name.lower() or ".appproxy.bak-" in low or ".bak-" in low:
+            continue
+        candidates.append(str(p))
+    return candidates
 
 # 常见 Windows 系统底层噪声进程，默认过滤以保持列表清爽
 SYSTEM_NOISE_EXES = {
@@ -291,10 +313,11 @@ def load_ui_settings() -> dict:
         "api_url": DEFAULT_API_URL,
         "secret": "",
         "default_proxy_node": "",
+        "main_config_path": "",
         "auto_apply": False,
         "hide_on_minimize": False,
         "geometry": "1120x700",
-        "api_geometry": "460x360",
+        "api_geometry": "540x470",
     }
     if not SETTINGS_FILE.exists():
         return defaults
@@ -316,9 +339,9 @@ def save_ui_settings(settings: dict) -> None:
         pass
 
 
-def load_selected_rules(path: Path) -> list[str]:
+def load_selected_rules(path: Path, custom_config_path: str = "") -> list[str]:
     """读取 proxy-apps.yaml 中已保存的 PROCESS-NAME 列表（若缺失则从主配置回退读取）。"""
-    fallback_cfg = resolve_per_app_config_file()
+    fallback_cfg = resolve_per_app_config_file(custom_config_path)
     target = path if path.exists() else fallback_cfg
     if not target.exists():
         return []
@@ -357,11 +380,490 @@ APP_PROXY_MARKER = "# 分应用代理配置"
 APP_PROXY_LEGACY_MARKER = "# 应急配置 (分应用代理版)"
 APP_PROXY_START = "# --- APP_PROXY_START ---"
 APP_PROXY_END = "# --- APP_PROXY_END ---"
+NATIVE_APP_PROXY_START = "# --- NATIVE_APP_PROXY_START ---"
+NATIVE_APP_PROXY_END = "# --- NATIVE_APP_PROXY_END ---"
+APP_PROXY_MARKER_PAIRS = (
+    (APP_PROXY_START, APP_PROXY_END),
+    (NATIVE_APP_PROXY_START, NATIVE_APP_PROXY_END),
+)
+BACKUP_KEEP_COUNT = 5
+BUILTIN_PROXY_NAMES = {
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "PASS",
+    "COMPATIBLE",
+    "GLOBAL",
+}
+PROXY_GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 APP_PROXY_FALLBACK = re.compile(
     r"""^(?P<indent>[ \t]*)-[ \t]*["']?MATCH,(?P<target>DIRECT|Proxy)["']?[ \t]*(?:\#.*)?$""",
     re.MULTILINE,
 )
 APP_PROXY_QUIC_RULE = "- AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+
+
+def _find_marker_pair(text: str) -> tuple[str, str] | None:
+    """查找文本中成对出现的起止标记；若不成对或缺失则返回 None。"""
+    for start_m, end_m in APP_PROXY_MARKER_PAIRS:
+        pat = re.compile(
+            rf"^[ \t]*{re.escape(start_m)}[ \t]*$.*?^[ \t]*{re.escape(end_m)}[ \t]*$",
+            re.MULTILINE | re.DOTALL,
+        )
+        if pat.search(text):
+            return start_m, end_m
+    return None
+
+
+def extract_marker_block_exes(config_path: Path) -> list[str] | None:
+    """读取主配置文件标记段内已有的 PROCESS-NAME 进程列表；若文件不存在或无成对标记返回 None。"""
+    if not config_path.is_file():
+        return None
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    pair = _find_marker_pair(text)
+    if pair is None:
+        return None
+    start_m, end_m = pair
+    pat = re.compile(
+        rf"^[ \t]*{re.escape(start_m)}[ \t]*$(?P<body>.*?)^[ \t]*{re.escape(end_m)}[ \t]*$",
+        re.MULTILINE | re.DOTALL,
+    )
+    m = pat.search(text)
+    if not m:
+        return None
+    exes: list[str] = []
+    seen: set[str] = set()
+    for raw_line in m.group("body").splitlines():
+        line = raw_line.strip()
+        if line.startswith("-"):
+            line = line[1:].strip()
+        if line.upper().startswith("PROCESS-NAME,"):
+            parts = line.split(",", 2)
+            if len(parts) >= 2 and parts[1].strip():
+                if len(parts) >= 3 and parts[2].strip().upper() == "DIRECT":
+                    continue
+                exe = parts[1].strip()
+                low = exe.lower()
+                if low not in PROXY_SELF_EXES and low not in seen:
+                    seen.add(low)
+                    exes.append(exe)
+    return exes
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] in ('"', "'") and len(val) >= 2 and val[-1] == val[0]:
+        return val[1:-1].strip()
+    if " #" in val:
+        val = val.split(" #", 1)[0].strip()
+    return val.strip('"').strip("'").strip()
+
+
+def _parse_yaml_inline_list(raw_inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    for ch in raw_inner:
+        if quote:
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            item = _unquote_yaml_scalar("".join(buf))
+            if item:
+                items.append(item)
+            buf.clear()
+        else:
+            buf.append(ch)
+    tail = _unquote_yaml_scalar("".join(buf))
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_yaml_flow_mapping(line: str) -> dict[str, str]:
+    """解析单行 YAML flow-style 映射（如 - { name: "Proxy", type: select, proxies: [A, B] }）。"""
+    start = line.find("{")
+    end = line.rfind("}")
+    if start < 0 or end <= start:
+        return {}
+    body = line[start + 1 : end]
+    pairs: dict[str, str] = {}
+    parts: list[str] = []
+    buf: list[str] = []
+    depth_sq = 0
+    depth_br = 0
+    quote: str | None = None
+    for ch in body:
+        if quote:
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+        elif ch == "[":
+            depth_sq += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth_sq = max(0, depth_sq - 1)
+            buf.append(ch)
+        elif ch == "{":
+            depth_br += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth_br = max(0, depth_br - 1)
+            buf.append(ch)
+        elif ch == "," and depth_sq == 0 and depth_br == 0:
+            parts.append("".join(buf))
+            buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    for part in parts:
+        if ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        key = _unquote_yaml_scalar(k)
+        if key:
+            pairs[key] = v.strip()
+    return pairs
+
+
+def extract_yaml_proxy_signature(yaml_text: str) -> dict:
+    """纯 Python 解析目标 YAML 的代理结构签名（支持 block-style 与 flow-style；不读取地址/密码/UUID）。"""
+    proxy_names: set[str] = set()
+    group_names: set[str] = set()
+    proxy_group_members: list[str] = []
+    proxy_group_uses_provider = False
+    dialer_proxies: dict[str, str] = {}
+    has_proxy_providers = False
+
+    section = ""
+    cur_name = ""
+    in_group_proxies = False
+    group_proxies_indent = -1
+    in_group_use = False
+    group_use_indent = -1
+
+    for raw_line in yaml_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            key = stripped.split(":", 1)[0].strip()
+            section = key if key in ("proxies", "proxy-groups", "proxy-providers") else ""
+            cur_name = ""
+            in_group_proxies = False
+            in_group_use = False
+            continue
+
+        if section == "proxy-providers":
+            if not stripped.startswith("#"):
+                has_proxy_providers = True
+            continue
+
+        if section == "proxies":
+            if re.match(r"^\s*-\s*\{", raw_line):
+                fmap = _parse_yaml_flow_mapping(raw_line)
+                pname = _unquote_yaml_scalar(fmap.get("name", ""))
+                if pname:
+                    proxy_names.add(pname)
+                    dp = _unquote_yaml_scalar(fmap.get("dialer-proxy", ""))
+                    if dp:
+                        dialer_proxies[pname] = dp
+                cur_name = ""
+                continue
+            m_item_name = re.match(r"^\s*-\s*name\s*:\s*(.+)$", raw_line)
+            if m_item_name:
+                cur_name = _unquote_yaml_scalar(m_item_name.group(1))
+                if cur_name:
+                    proxy_names.add(cur_name)
+                continue
+            if cur_name:
+                m_dp = re.match(r"^\s+dialer-proxy\s*:\s*(.+)$", raw_line)
+                if m_dp:
+                    dp = _unquote_yaml_scalar(m_dp.group(1))
+                    if dp:
+                        dialer_proxies[cur_name] = dp
+
+        elif section == "proxy-groups":
+            if re.match(r"^\s*-\s*\{", raw_line):
+                fmap = _parse_yaml_flow_mapping(raw_line)
+                gname = _unquote_yaml_scalar(fmap.get("name", ""))
+                cur_name = ""
+                in_group_proxies = False
+                in_group_use = False
+                if gname:
+                    group_names.add(gname)
+                    use_val = fmap.get("use", "").strip()
+                    if use_val and use_val != "[]":
+                        has_proxy_providers = True
+                        if gname == "Proxy":
+                            proxy_group_uses_provider = True
+                    if gname == "Proxy" and "proxies" in fmap:
+                        raw_p = fmap["proxies"].strip()
+                        if raw_p.startswith("[") and raw_p.endswith("]"):
+                            proxy_group_members = _parse_yaml_inline_list(raw_p[1:-1])
+                continue
+            m_gname = re.match(r"^\s*-\s*name\s*:\s*(.+)$", raw_line)
+            if m_gname:
+                cur_name = _unquote_yaml_scalar(m_gname.group(1))
+                in_group_proxies = False
+                in_group_use = False
+                if cur_name:
+                    group_names.add(cur_name)
+                continue
+            if cur_name:
+                m_use_inline = re.match(r"^\s+use\s*:\s*\[(.*)\]\s*$", raw_line)
+                if m_use_inline:
+                    in_group_use = False
+                    if _parse_yaml_inline_list(m_use_inline.group(1)):
+                        has_proxy_providers = True
+                        if cur_name == "Proxy":
+                            proxy_group_uses_provider = True
+                    continue
+                if re.match(r"^\s+use\s*:\s*$", raw_line):
+                    in_group_use = True
+                    group_use_indent = indent
+                    in_group_proxies = False
+                    continue
+                if in_group_use:
+                    if indent <= group_use_indent and not stripped.startswith("-"):
+                        in_group_use = False
+                    elif re.match(r"^\s*-\s*(.+)$", raw_line):
+                        has_proxy_providers = True
+                        if cur_name == "Proxy":
+                            proxy_group_uses_provider = True
+                        continue
+
+            if cur_name == "Proxy":
+                m_inline = re.match(r"^\s+proxies\s*:\s*\[(.*)\]\s*$", raw_line)
+                if m_inline:
+                    in_group_proxies = False
+                    proxy_group_members = _parse_yaml_inline_list(m_inline.group(1))
+                    continue
+                if re.match(r"^\s+proxies\s*:\s*$", raw_line):
+                    in_group_proxies = True
+                    group_proxies_indent = indent
+                    proxy_group_members = []
+                    continue
+                if in_group_proxies:
+                    if indent <= group_proxies_indent and not stripped.startswith("-"):
+                        in_group_proxies = False
+                    else:
+                        m_mem = re.match(r"^\s*-\s*(.+)$", raw_line)
+                        if m_mem:
+                            mem = _unquote_yaml_scalar(m_mem.group(1))
+                            if mem:
+                                proxy_group_members.append(mem)
+
+    return {
+        "group_names": group_names,
+        "proxy_names": proxy_names,
+        "proxy_group_members": proxy_group_members,
+        "proxy_group_uses_provider": proxy_group_uses_provider,
+        "dialer_proxies": dialer_proxies,
+        "has_proxy_providers": has_proxy_providers,
+    }
+
+
+def preflight_check_live_config(
+    yaml_text: str,
+    api_url: str = DEFAULT_API_URL,
+    secret: str = "",
+) -> tuple[str, list[str]]:
+    """热更新前只读预检：比对目标 YAML 与 FlClash 实时 /proxies 的代理结构。
+
+    返回 (status, reasons):
+    - status == "match": 结构一致，可安全热更新
+    - status == "mismatch": 检测到结构差异
+    - status == "unverified": API 异常或解析为空（无法确认，按不一致拦截）
+    """
+    target = extract_yaml_proxy_signature(yaml_text)
+    if not target["group_names"] and not target["proxy_names"]:
+        return (
+            "unverified",
+            ["目标主配置未能解析出任何代理组或节点（内容为空或格式不受支持），已按无法确认拦截"],
+        )
+
+    code, data, err = _api_request(api_url, "/proxies", secret=secret, timeout=2.5)
+    if code != 200 or not isinstance(data, dict) or not isinstance(data.get("proxies"), dict):
+        detail = (
+            "需要 Secret 鉴权"
+            if code == 401
+            else (err or (f"HTTP {code}" if code else "无法连接 API 或超时"))
+        )
+        return "unverified", [f"无法获取 FlClash 实时代理列表（{detail}），已停止自动覆盖"]
+
+    live_map: dict = data["proxies"]
+    live_groups: set[str] = set()
+    live_nodes: set[str] = set()
+    live_provider_nodes: set[str] = set()
+    live_dialer: dict[str, str] = {}
+    live_proxy_members: list[str] = []
+
+    for name, obj in live_map.items():
+        if name in BUILTIN_PROXY_NAMES or not isinstance(obj, dict):
+            continue
+        ptype = str(obj.get("type") or "")
+        if isinstance(obj.get("all"), list) or ptype in PROXY_GROUP_TYPES:
+            live_groups.add(name)
+            if name == "Proxy":
+                live_proxy_members = [str(x) for x in (obj.get("all") or [])]
+        else:
+            live_nodes.add(name)
+            prov_name = str(obj.get("provider-name") or "").strip()
+            if prov_name:
+                live_provider_nodes.add(name)
+            dp = str(obj.get("dialer-proxy") or "").strip()
+            if dp:
+                live_dialer[name] = dp
+
+    if not live_groups and not live_nodes:
+        return "unverified", ["FlClash 实时 /proxies 未返回有效代理组或节点，已按无法确认拦截"]
+
+    # 若目标配置声明了 proxy-providers，实时端由 provider 动态加载的节点（带 provider-name）不与静态 proxies 冲突
+    comparable_live_nodes = (
+        (live_nodes - live_provider_nodes) if target["has_proxy_providers"] else live_nodes
+    )
+    comparable_live_dialer = (
+        {k: v for k, v in live_dialer.items() if k not in live_provider_nodes}
+        if target["has_proxy_providers"]
+        else live_dialer
+    )
+
+    reasons: list[str] = []
+    if target["group_names"] != live_groups:
+        only_live = sorted(live_groups - target["group_names"])
+        only_target = sorted(target["group_names"] - live_groups)
+        reasons.append(
+            f"代理组集合不一致（运行中独有: {only_live or '无'}；目标配置独有: {only_target or '无'}）"
+        )
+    if target["proxy_names"] != comparable_live_nodes:
+        only_live = sorted(comparable_live_nodes - target["proxy_names"])
+        only_target = sorted(target["proxy_names"] - comparable_live_nodes)
+        reasons.append(
+            f"节点集合不一致（运行中独有: {only_live or '无'}；目标配置独有: {only_target or '无'}）"
+        )
+    if target["proxy_group_uses_provider"]:
+        missing_static = [
+            m for m in target["proxy_group_members"] if m not in live_proxy_members
+        ]
+        if missing_static:
+            reasons.append(
+                f"Proxy 组缺少目标静态成员（缺失: {missing_static}；运行中: {live_proxy_members}）"
+            )
+    elif target["proxy_group_members"] != live_proxy_members:
+        reasons.append(
+            f"Proxy 组成员列表不一致（运行中: {live_proxy_members}；目标配置: {target['proxy_group_members']}）"
+        )
+    if target["dialer_proxies"] != comparable_live_dialer:
+        reasons.append(
+            f"链式代理 dialer-proxy 配置不一致（运行中: {comparable_live_dialer or '无'}；目标配置: {target['dialer_proxies'] or '无'}）"
+        )
+    if reasons:
+        return "mismatch", reasons
+    return "match", []
+
+
+def _backup_yaml_with_retention(
+    path: Path, keep: int = BACKUP_KEEP_COUNT, *, backup_dir: Path | None = None
+) -> Path | None:
+    """写入前带时间戳备份到管理器 backups/ 目录（按原文件名区分，仅清理本工具生成的备份，保留最近 keep 份）。"""
+    if not path.is_file():
+        return None
+    target_dir = backup_dir if backup_dir is not None else BACKUPS_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    bak = target_dir / f"{path.name}.appproxy.bak-{ts}"
+    seq = 1
+    while bak.exists():
+        bak = target_dir / f"{path.name}.appproxy.bak-{ts}-{seq:02d}"
+        seq += 1
+    bak.write_bytes(path.read_bytes())
+
+    own_pat = re.compile(
+        rf"^{re.escape(path.name)}\.appproxy\.bak-\d{{8}}-\d{{6}}(?:-\d{{2}})?$"
+    )
+    own_backups = sorted(
+        (p for p in target_dir.iterdir() if p.is_file() and own_pat.match(p.name)),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for stale in own_backups[max(1, keep) :]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    return bak
+
+
+def _replace_rules_block_in_text(
+    text: str,
+    sorted_exes: list[str],
+    *,
+    proxy_all: bool | None = None,
+    strict_markers: bool = False,
+) -> tuple[str, tuple[str, str]]:
+    """仅替换起止标记间的 PROCESS-NAME 规则段（及按需更新 MATCH/QUIC），不改动代理组、节点、dns、tun。"""
+    fallback = APP_PROXY_FALLBACK.search(text)
+    if fallback is None:
+        raise ValueError("配置缺少可切换的 MATCH,DIRECT 或 MATCH,Proxy 兜底规则。")
+    marker_pair = _find_marker_pair(text)
+    if marker_pair is None:
+        if strict_markers:
+            raise ValueError(
+                "目标主配置缺少成对的规则段标记（# --- APP_PROXY_START/END --- 或 "
+                "# --- NATIVE_APP_PROXY_START/END ---），为保护原配置已拒绝写入。"
+            )
+        marker_pair = (APP_PROXY_START, APP_PROXY_END)
+        has_existing_pair = False
+    else:
+        has_existing_pair = True
+
+    start_m, end_m = marker_pair
+    if proxy_all is None:
+        proxy_all = fallback["target"] == "Proxy"
+    target = "Proxy" if proxy_all else "DIRECT"
+    text = text[: fallback.start("target")] + target + text[fallback.end("target") :]
+    quic_rule = f"# {APP_PROXY_QUIC_RULE}" if proxy_all else APP_PROXY_QUIC_RULE
+    text = re.sub(
+        rf"^([ \t]*)(?:# )?{re.escape(APP_PROXY_QUIC_RULE)}[ \t]*$",
+        lambda match: match[1] + quic_rule,
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+
+    rule_lines = [f"  - PROCESS-NAME,{exe},Proxy" for exe in sorted_exes]
+    block_body = "\n".join(rule_lines)
+    new_block = (
+        f"  {start_m}\n{block_body}\n  {end_m}"
+        if block_body
+        else f"  {start_m}\n  {end_m}"
+    )
+    if has_existing_pair:
+        pattern = re.compile(
+            rf"^[ \t]*{re.escape(start_m)}[ \t]*$.*?^[ \t]*{re.escape(end_m)}[ \t]*$",
+            re.MULTILINE | re.DOTALL,
+        )
+        updated_text = pattern.sub(new_block, text, count=1)
+    else:
+        updated_text = APP_PROXY_FALLBACK.sub(
+            lambda match: new_block + "\n" + match[0], text, count=1
+        )
+    return updated_text, marker_pair
 
 
 def configured_proxy_all(config_path: Path) -> bool:
@@ -372,69 +874,58 @@ def configured_proxy_all(config_path: Path) -> bool:
 
 
 def sync_per_app_config(
-    exes: list[str], config_path: Path | None = None, *, proxy_all: bool | None = None
-) -> str:
-    """将勾选的进程规则直接内联写入 flclash-per-app.yaml，并同步 FlClash 已导入的对应配置副本。"""
+    exes: list[str],
+    config_path: Path | None = None,
+    *,
+    proxy_all: bool | None = None,
+    strict_markers: bool = False,
+    profiles_dir: Path | None = None,
+    backup_dir: Path | None = None,
+) -> tuple[str, list[tuple[str, str]]]:
+    """将勾选的进程规则内联写入主配置文件，并仅同步同标记且同结构的 FlClash profiles 副本。
+
+    返回 (updated_text, profile_sync_errors)，其中 profile_sync_errors 为 [(文件名, 失败原因), ...]。
+    """
     if config_path is None:
         config_path = resolve_per_app_config_file()
     if not config_path.exists():
         raise FileNotFoundError(
-            f"未找到配置文件 {config_path.name}，请确保它与本程序放在同一目录下。"
+            f"未找到配置文件 {config_path}，请在右上角「设置」中确认主配置文件路径。"
         )
     clean_exes = [e for e in exes if e.lower() not in PROXY_SELF_EXES]
     sorted_exes = sorted(set(clean_exes), key=str.lower)
-    rule_lines = [f"  - PROCESS-NAME,{exe},Proxy" for exe in sorted_exes]
-    block_body = "\n".join(rule_lines)
-    new_block = (
-        f"  {APP_PROXY_START}\n{block_body}\n  {APP_PROXY_END}"
-        if block_body
-        else f"  {APP_PROXY_START}\n  {APP_PROXY_END}"
-    )
 
     text = config_path.read_text(encoding="utf-8")
-    fallback = APP_PROXY_FALLBACK.search(text)
-    if fallback is None:
-        raise ValueError("配置缺少可切换的 MATCH,DIRECT 或 MATCH,Proxy 兜底规则。")
-    if proxy_all is None:
-        proxy_all = fallback["target"] == "Proxy"
-    target = "Proxy" if proxy_all else "DIRECT"
-    text = text[:fallback.start("target")] + target + text[fallback.end("target"):]
-    quic_rule = f"# {APP_PROXY_QUIC_RULE}" if proxy_all else APP_PROXY_QUIC_RULE
-    text = re.sub(
-        rf"^([ \t]*)(?:# )?{re.escape(APP_PROXY_QUIC_RULE)}[ \t]*$",
-        lambda match: match[1] + quic_rule,
-        text,
-        count=1,
-        flags=re.MULTILINE,
+    updated_text, marker_pair = _replace_rules_block_in_text(
+        text, sorted_exes, proxy_all=proxy_all, strict_markers=strict_markers
     )
-    pattern = re.compile(
-        rf"^[ \t]*{re.escape(APP_PROXY_START)}.*?^[ \t]*{re.escape(APP_PROXY_END)}",
-        re.MULTILINE | re.DOTALL,
-    )
-    if pattern.search(text):
-        updated_text = pattern.sub(new_block, text, count=1)
-    else:
-        updated_text = APP_PROXY_FALLBACK.sub(
-            lambda match: new_block + "\n" + match[0], text, count=1
-        )
+    main_sig = extract_yaml_proxy_signature(updated_text)
 
+    _backup_yaml_with_retention(config_path, keep=BACKUP_KEEP_COUNT, backup_dir=backup_dir)
     config_path.write_text(updated_text, encoding="utf-8")
 
-    # 若用户已在 FlClash 中导入过本分应用配置，同步更新其 profiles/<id>.yaml，确保重启 FlClash 后不丢失勾选与三通道配置
-    profiles_dir = FLCLASH_DATA_DIR / "profiles"
-    if profiles_dir.is_dir():
-        for pf in profiles_dir.glob("*.yaml"):
+    # 收紧 profiles/*.yaml 同步范围：仅同步包含同一对标记且代理组/节点结构与主配置一致的副本；备份统一写到管理器 backups/
+    profile_sync_errors: list[tuple[str, str]] = []
+    target_profiles_dir = (
+        profiles_dir if profiles_dir is not None else (FLCLASH_DATA_DIR / "profiles")
+    )
+    if target_profiles_dir.is_dir():
+        for pf in sorted(target_profiles_dir.glob("*.yaml"), key=lambda x: x.name.lower()):
             try:
                 pf_text = pf.read_text(encoding="utf-8", errors="ignore")
-                if any(
-                    m in pf_text
-                    for m in (APP_PROXY_MARKER, APP_PROXY_LEGACY_MARKER, APP_PROXY_START)
-                ):
-                    pf.write_text(updated_text, encoding="utf-8")
-            except Exception:
-                pass
+                if _find_marker_pair(pf_text) != marker_pair:
+                    continue
+                if extract_yaml_proxy_signature(pf_text) != main_sig:
+                    continue
+                pf_updated, _ = _replace_rules_block_in_text(
+                    pf_text, sorted_exes, proxy_all=proxy_all, strict_markers=True
+                )
+                _backup_yaml_with_retention(pf, keep=BACKUP_KEEP_COUNT, backup_dir=backup_dir)
+                pf.write_text(pf_updated, encoding="utf-8")
+            except Exception as exc:
+                profile_sync_errors.append((pf.name, str(exc)))
 
-    return updated_text
+    return updated_text, profile_sync_errors
 
 
 def _api_request(
@@ -548,21 +1039,72 @@ def apply_per_app_config_live(
     )
 
 
+def hot_reload_config(
+    yaml_text: str | None = None,
+    *,
+    config_path: Path | None = None,
+    custom_config_path: str = "",
+    api_url: str = DEFAULT_API_URL,
+    secret: str = "",
+    default_node: str = "",
+    confirm_callback: callable | None = None,
+    dry_run: bool = False,
+) -> tuple[bool, str, str]:
+    """唯一热更新入口：强制先执行只读结构预检，保存、托盘、设置弹窗、auto_apply 均统一走此函数。
+
+    返回 (ok, message, preflight_status)。
+    """
+    cfg_path = config_path if config_path is not None else resolve_per_app_config_file(custom_config_path)
+    if yaml_text is None:
+        if not cfg_path.is_file():
+            return False, f"未找到主配置文件：{cfg_path}", "unverified"
+        try:
+            yaml_text = cfg_path.read_text(encoding="utf-8")
+        except Exception as exc:
+            return False, f"无法读取主配置文件 {cfg_path.name}：{exc}", "unverified"
+
+    pf_status, pf_reasons = preflight_check_live_config(
+        yaml_text, api_url=api_url, secret=secret
+    )
+    if dry_run:
+        if pf_status == "match":
+            return True, f"API 在线且主配置（{cfg_path.name}）与 FlClash 运行结构一致", pf_status
+        return False, f"主配置（{cfg_path.name}）预检未通过：{pf_reasons[0]}", pf_status
+
+    if pf_status != "match":
+        if confirm_callback is None:
+            return False, f"已拦截自动热更新：{pf_reasons[0]}", pf_status
+        if not confirm_callback(cfg_path, pf_status, pf_reasons):
+            return False, "已取消热更新（本地配置已安全保存）", pf_status
+
+    ok, msg = apply_per_app_config_live(
+        yaml_text,
+        api_url=api_url,
+        secret=secret,
+        default_node=default_node,
+    )
+    return ok, msg, pf_status
+
+
 def reload_mihomo_provider(
     api_url: str = DEFAULT_API_URL,
     provider: str = PROVIDER_NAME,
     secret: str = "",
     default_node: str = "",
+    custom_config_path: str = "",
+    confirm_callback: callable | None = None,
 ) -> tuple[bool, str]:
-    """兼容旧接口：同步并热加载当前分应用配置文件。"""
-    cfg_file = resolve_per_app_config_file()
+    """兼容旧接口：统一走带预检的 hot_reload_config 入口。"""
+    cfg_file = resolve_per_app_config_file(custom_config_path)
     if cfg_file.exists():
-        return apply_per_app_config_live(
-            cfg_file.read_text(encoding="utf-8"),
+        ok, msg, _ = hot_reload_config(
+            config_path=cfg_file,
             api_url=api_url,
             secret=secret,
             default_node=default_node,
+            confirm_callback=confirm_callback,
         )
+        return ok, msg
     code, _, err = _api_request(
         api_url, f"/providers/rules/{provider}", method="PUT", secret=secret, timeout=3.0
     )
@@ -2517,7 +3059,7 @@ class SiblingExeDialog(tk.Toplevel):
 
 
 class ApiSettingsDialog(tk.Toplevel):
-    """配置 Mihomo External Controller API 地址与密钥。"""
+    """配置主配置文件路径与 Mihomo External Controller API 地址与密钥。"""
 
     def __init__(
         self,
@@ -2525,6 +3067,7 @@ class ApiSettingsDialog(tk.Toplevel):
         theme_name: str,
         api_url: str,
         secret: str,
+        main_config_path: str,
         detected_controller: str,
         on_save: callable,
         geometry: str,
@@ -2536,7 +3079,7 @@ class ApiSettingsDialog(tk.Toplevel):
         self.on_resize_saved = on_resize_saved
 
         self.withdraw()
-        self.title("FlClash 热更新 API 设置")
+        self.title("FlClash 主配置与热更新 API 设置")
         self.resizable(True, True)
         self.configure(bg=self.pal["bg"])
         self.transient(parent)
@@ -2550,6 +3093,68 @@ class ApiSettingsDialog(tk.Toplevel):
 
         tk.Label(
             card,
+            text="主配置文件 (Main YAML)",
+            font=("Microsoft YaHei UI", 11, "bold"),
+            fg=self.pal["text"],
+            bg=self.pal["surface"],
+        ).pack(anchor="w")
+
+        cfg_hint = (
+            "留空则沿用默认 flclash-per-app.yaml。手动指定主配置时，仅替换成对标记"
+            "（APP_PROXY_START/END 或 NATIVE_APP_PROXY_START/END）间的规则，缺标记将拒绝写入。"
+        )
+        cfg_hint_label = tk.Label(
+            card,
+            text=cfg_hint,
+            wraplength=360,
+            justify="left",
+            font=("Microsoft YaHei UI", 8),
+            fg=self.pal["muted"],
+            bg=self.pal["surface"],
+        )
+        cfg_hint_label.pack(anchor="w", pady=(4, 8))
+        wrapped_labels.append(cfg_hint_label)
+
+        cfg_row = tk.Frame(card, bg=self.pal["surface"])
+        cfg_row.pack(fill=tk.X, pady=(0, 12))
+        self.config_var = tk.StringVar(value=main_config_path)
+        candidates = [""] + discover_local_config_candidates()
+        if main_config_path and main_config_path not in candidates:
+            candidates.append(main_config_path)
+        self.config_combo = ttk.Combobox(
+            cfg_row,
+            textvariable=self.config_var,
+            values=candidates,
+            font=("Consolas", 9),
+        )
+        self.config_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=2)
+        tk.Button(
+            cfg_row,
+            text="浏览...",
+            command=self._browse_config,
+            bg=self.pal["pill_bg"],
+            fg=self.pal["text"],
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        tk.Button(
+            cfg_row,
+            text="恢复默认",
+            command=lambda: self.config_var.set(""),
+            bg=self.pal["pill_bg"],
+            fg=self.pal["text"],
+            relief=tk.FLAT,
+            padx=8,
+            pady=3,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.LEFT, padx=(4, 0))
+
+        tk.Label(
+            card,
             text="外部控制器 (External Controller)",
             font=("Microsoft YaHei UI", 11, "bold"),
             fg=self.pal["text"],
@@ -2560,13 +3165,13 @@ class ApiSettingsDialog(tk.Toplevel):
         hint_label = tk.Label(
             card,
             text=hint,
-            wraplength=296,
+            wraplength=360,
             justify="left",
             font=("Microsoft YaHei UI", 8),
             fg=self.pal["muted"],
             bg=self.pal["surface"],
         )
-        hint_label.pack(anchor="w", pady=(4, 12))
+        hint_label.pack(anchor="w", pady=(4, 10))
         wrapped_labels.append(hint_label)
 
         tk.Label(
@@ -2611,7 +3216,7 @@ class ApiSettingsDialog(tk.Toplevel):
             controller_label = tk.Label(
                 card,
                 text=f"当前 FlClash 检测到的控制器地址: {detected_controller}",
-                wraplength=296,
+                wraplength=360,
                 justify=tk.LEFT,
                 font=("Microsoft YaHei UI", 8),
                 fg=self.pal["accent"],
@@ -2634,7 +3239,7 @@ class ApiSettingsDialog(tk.Toplevel):
         ).pack(side=tk.RIGHT, padx=(8, 0))
         tk.Button(
             btn_row,
-            text="保存并测试连接",
+            text="保存并测试预检",
             command=self._save,
             bg=self.pal["accent"],
             fg=self.pal["accent_text"],
@@ -2646,7 +3251,7 @@ class ApiSettingsDialog(tk.Toplevel):
         ).pack(side=tk.RIGHT)
 
         self.update_idletasks()
-        self.minsize(360, self.winfo_reqheight())
+        self.minsize(420, self.winfo_reqheight())
         self.geometry(geometry)
 
         def wrap_to_card(event: tk.Event) -> None:
@@ -2658,6 +3263,22 @@ class ApiSettingsDialog(tk.Toplevel):
         apply_dwm_dark_titlebar(self, theme_name == "dark")
         self.grab_set()
 
+    def _browse_config(self) -> None:
+        initial_dir = str(BASE_DIR)
+        cur = self.config_var.get().strip()
+        if cur:
+            p = Path(cur)
+            if p.parent.is_dir():
+                initial_dir = str(p.parent)
+        file_path = filedialog.askopenfilename(
+            parent=self,
+            title="选择 FlClash 主配置文件 (.yaml)",
+            initialdir=initial_dir,
+            filetypes=[("YAML 配置文件", "*.yaml;*.yml"), ("所有文件", "*.*")],
+        )
+        if file_path:
+            self.config_var.set(file_path)
+
     def _close(self) -> None:
         self.on_resize_saved(f"{self.winfo_width()}x{self.winfo_height()}")
         self.destroy()
@@ -2666,11 +3287,128 @@ class ApiSettingsDialog(tk.Toplevel):
         url = self.url_var.get().strip() or DEFAULT_API_URL
         if not url.startswith(("http://", "https://")):
             url = "http://" + url
-        self.on_save(url, self.secret_var.get().strip())
+        self.on_save(url, self.secret_var.get().strip(), self.config_var.get().strip())
         self._close()
 
 
 # --- 主界面 ---
+
+
+class SwitchConfigConfirmDialog(tk.Toplevel):
+    """切换主配置后，当当前白名单与新配置规则段不一致时，提供明确动作按钮的三选一确认窗。"""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        theme_name: str,
+        cfg_name: str,
+        cur_count: int,
+        new_count: int,
+        to_add: list[str],
+        to_remove: list[str],
+    ) -> None:
+        super().__init__(parent)
+        self.pal = THEMES[theme_name]
+        self.result = "keep_only"  # 最安全默认动作：只切换，不改动
+
+        self.withdraw()
+        self.title("切换主配置：白名单差异确认")
+        self.resizable(False, False)
+        self.configure(bg=self.pal["bg"])
+        self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", lambda: self._choose("keep_only"))
+
+        card = tk.Frame(self, bg=self.pal["surface"], padx=18, pady=16)
+        card.pack(fill=tk.BOTH, expand=True, padx=14, pady=14)
+
+        tk.Label(
+            card,
+            text=f"已切换主配置为：{cfg_name}",
+            font=("Microsoft YaHei UI", 11, "bold"),
+            fg=self.pal["text"],
+            bg=self.pal["surface"],
+        ).pack(anchor="w")
+
+        add_preview = "、".join(to_add[:6]) + (" 等" if len(to_add) > 6 else "")
+        rm_preview = "、".join(to_remove[:6]) + (" 等" if len(to_remove) > 6 else "")
+        lines = [
+            f"当前白名单有 {cur_count} 项，新配置规则段已有 {new_count} 项。",
+            f"若用当前白名单覆盖新配置：将新增 {len(to_add)} 项、移除 {len(to_remove)} 项。",
+        ]
+        if to_add:
+            lines.append(f"• 将新增：{add_preview}")
+        if to_remove:
+            lines.append(f"• 将移除：{rm_preview}")
+        lines.append("\n请选择处理方式（默认选中最安全的「只切换，不改动」）：")
+
+        tk.Label(
+            card,
+            text="\n".join(lines),
+            wraplength=460,
+            justify="left",
+            font=("Microsoft YaHei UI", 9),
+            fg=self.pal["text_secondary"],
+            bg=self.pal["surface"],
+        ).pack(anchor="w", pady=(8, 16))
+
+        btn_row = tk.Frame(card, bg=self.pal["surface"])
+        btn_row.pack(fill=tk.X)
+
+        self.overwrite_btn = tk.Button(
+            btn_row,
+            text="用当前白名单覆盖",
+            command=lambda: self._choose("overwrite"),
+            bg=self.pal["pill_bg"],
+            fg=self.pal["text"],
+            relief=tk.FLAT,
+            padx=12,
+            pady=6,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.overwrite_btn.pack(side=tk.LEFT)
+
+        self.load_new_btn = tk.Button(
+            btn_row,
+            text="载入新配置的白名单",
+            command=lambda: self._choose("load_new"),
+            bg=self.pal["pill_bg"],
+            fg=self.pal["text"],
+            relief=tk.FLAT,
+            padx=12,
+            pady=6,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.load_new_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        self.keep_btn = tk.Button(
+            btn_row,
+            text="只切换，不改动",
+            command=lambda: self._choose("keep_only"),
+            bg=self.pal["accent"],
+            fg=self.pal["accent_text"],
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            default=tk.ACTIVE,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self.keep_btn.pack(side=tk.RIGHT, padx=(12, 0))
+
+        self.bind("<Return>", lambda _e: self._choose("keep_only"))
+        self.bind("<Escape>", lambda _e: self._choose("keep_only"))
+
+        self.update_idletasks()
+        self.deiconify()
+        apply_dwm_dark_titlebar(self, theme_name == "dark")
+        self.grab_set()
+        self.keep_btn.focus_set()
+
+    def _choose(self, action: str) -> None:
+        self.result = action
+        self.destroy()
 
 
 def layout_resizable_row(row: tk.Frame, left: tk.Frame, right: tk.Frame) -> None:
@@ -2680,12 +3418,17 @@ def layout_resizable_row(row: tk.Frame, left: tk.Frame, right: tk.Frame) -> None
 
     def reflow(_event: tk.Event | None = None) -> None:
         nonlocal stacked
-        inset = 2 * sum(
-            row.winfo_pixels(str(row.cget(option)))
-            for option in ("padx", "highlightthickness")
-        )
-        available = row.winfo_width() - inset
-        needs_stack = available < left.winfo_reqwidth() + right.winfo_reqwidth() + 8
+        try:
+            if not (row.winfo_exists() and left.winfo_exists() and right.winfo_exists()):
+                return
+            inset = 2 * sum(
+                row.winfo_pixels(str(row.cget(option)))
+                for option in ("padx", "highlightthickness")
+            )
+            available = row.winfo_width() - inset
+            needs_stack = available < left.winfo_reqwidth() + right.winfo_reqwidth() + 8
+        except tk.TclError:
+            return
         if needs_stack == stacked:
             return
         stacked = needs_stack
@@ -2715,7 +3458,7 @@ class AppProxyManagerUI:
             self.theme_name = "dark"
         self.pal = THEMES[self.theme_name]
 
-        self.root.title("FlClash 分应用代理管理器")
+        self.root.title(f"FlClash 分应用代理管理器 {APP_VERSION}")
         default_geom = f"{int(1120 * min(dpi_scale, 1.35))}x{int(700 * min(dpi_scale, 1.35))}"
         self.root.geometry(self.settings.get("geometry", default_geom))
         self.root.resizable(True, True)
@@ -2742,11 +3485,12 @@ class AppProxyManagerUI:
         self.sort_reverse = False
         self.env_status = FlClashEnvStatus()
 
-        for exe in load_selected_rules(RULES_FILE):
+        main_cfg = self.settings.get("main_config_path", "")
+        for exe in load_selected_rules(RULES_FILE, custom_config_path=main_cfg):
             self.selected_keys[exe.lower()] = exe
         self.saved_keys = dict(self.selected_keys)
         try:
-            self.proxy_all = configured_proxy_all(resolve_per_app_config_file())
+            self.proxy_all = configured_proxy_all(resolve_per_app_config_file(main_cfg))
         except (OSError, UnicodeError):
             self.proxy_all = False
 
@@ -2769,7 +3513,7 @@ class AppProxyManagerUI:
         self.tray_icon = Win32TrayIcon(
             tooltip="FlClash 分应用代理管理器",
             on_restore=lambda: self._ui_queue.put(self.restore_from_tray),
-            on_apply=lambda: self._ui_queue.put(lambda: self.save_and_apply(silent=True)),
+            on_apply=lambda: self._ui_queue.put(self.tray_hot_reload),
             on_exit=lambda: self._ui_queue.put(self.quit_app),
         )
         self.tray_icon.start()
@@ -3551,7 +4295,8 @@ class AppProxyManagerUI:
     def _update_proxy_mode_controls(self) -> None:
         current = "全部应用代理" if self.proxy_all else "白名单代理"
         next_mode = "白名单代理" if self.proxy_all else "全部应用代理"
-        self.subtitle_lbl.configure(text=f"已保存模式 · {current}")
+        cfg_name = resolve_per_app_config_file(self.settings.get("main_config_path", "")).name
+        self.subtitle_lbl.configure(text=f"{APP_VERSION} · 已保存模式 · {current} · {cfg_name}")
         self.proxy_mode_btn.configure(text=f"切到{next_mode}")
 
     def toggle_proxy_mode(self) -> None:
@@ -3746,7 +4491,7 @@ class AppProxyManagerUI:
 
     def show_health_guide(self) -> None:
         s = self.env_status
-        cfg_file = resolve_per_app_config_file()
+        cfg_file = resolve_per_app_config_file(self.settings.get("main_config_path", ""))
         live_mode = (
             "全部应用代理" if s.proxy_all_active else
             "白名单代理" if s.per_app_profile_active else "待确认"
@@ -3778,6 +4523,7 @@ class AppProxyManagerUI:
             self.theme_name,
             self.settings.get("api_url", DEFAULT_API_URL),
             self.settings.get("secret", ""),
+            self.settings.get("main_config_path", ""),
             self.env_status.detected_controller,
             on_save=self._on_api_settings_saved,
             geometry=self.settings["api_geometry"],
@@ -3788,17 +4534,91 @@ class AppProxyManagerUI:
         self.settings["api_geometry"] = geometry
         save_ui_settings(self.settings)
 
-    def _on_api_settings_saved(self, url: str, secret: str) -> None:
+    def _confirm_preflight_mismatch(
+        self, cfg_path: Path, pf_status: str, pf_reasons: list[str]
+    ) -> bool:
+        reason_text = "\n".join(f"• {r}" for r in pf_reasons)
+        return messagebox.askyesno(
+            "热更新结构预检拦截",
+            f"目标主配置（{cfg_path.name}）与 FlClash 当前运行配置不一致或无法确认：\n\n"
+            f"{reason_text}\n\n"
+            "本地配置文件已安全保存。直接热更新会覆盖 FlClash 内存中的代理组与节点。\n"
+            "确定仍要继续热更新吗？（建议选「否」，在 FlClash 中确认当前启用的配置后再热更新）",
+            default=messagebox.NO,
+            parent=self.root,
+        )
+
+    def _on_api_settings_saved(self, url: str, secret: str, main_config_path: str) -> None:
+        prev_cfg_file = resolve_per_app_config_file(self.settings.get("main_config_path", ""))
         self.settings["api_url"] = url
         self.settings["secret"] = secret
+        self.settings["main_config_path"] = main_config_path
         save_ui_settings(self.settings)
+
+        cfg_file = resolve_per_app_config_file(main_config_path)
+        switched = prev_cfg_file.resolve() != cfg_file.resolve()
+        try:
+            self.proxy_all = configured_proxy_all(cfg_file)
+        except (OSError, UnicodeError):
+            pass
+        self._update_proxy_mode_controls()
         self._start_env_poll()
-        ok, msg = reload_mihomo_provider(
+
+        # 切换主配置后：比对当前白名单（proxy-apps.yaml / 界面勾选）与新配置已有规则段，不一致时弹窗让用户确认
+        if switched and cfg_file.is_file():
+            existing_exes = extract_marker_block_exes(cfg_file)
+            if existing_exes is not None:
+                cur_map = {k: v for k, v in self.selected_keys.items()}
+                new_map = {e.lower(): e for e in existing_exes}
+                to_add = sorted(cur_map[k] for k in (set(cur_map) - set(new_map)))
+                to_remove = sorted(new_map[k] for k in (set(new_map) - set(cur_map)))
+                if to_add or to_remove:
+                    dlg = SwitchConfigConfirmDialog(
+                        self.root,
+                        self.theme_name,
+                        cfg_file.name,
+                        len(cur_map),
+                        len(new_map),
+                        to_add,
+                        to_remove,
+                    )
+                    self.root.wait_window(dlg)
+                    choice = dlg.result
+                    if choice == "overwrite":
+                        self.save_and_apply(silent=False)
+                        return
+                    if choice == "load_new":
+                        self.selected_keys = dict(new_map)
+                        self.saved_keys = dict(new_map)
+                        for low, exe in new_map.items():
+                            if low not in self.apps:
+                                self.apps[low] = AppEntry(
+                                    exe=exe,
+                                    display_name=exe[:-4] if exe.lower().endswith(".exe") else exe,
+                                    sources={"当前规则"},
+                                )
+                        try:
+                            save_selected_rules(RULES_FILE, list(new_map.values()))
+                        except Exception:
+                            pass
+                        self._update_filter_pills()
+                        self.refresh_table()
+                        self.refresh_whitelist_panel()
+                        self._update_save_button_state()
+                        self.status_var.set(
+                            f"✅ 已载入 {cfg_file.name} 中的 {len(new_map)} 项规则到白名单"
+                        )
+                        return
+
+        # 统一走唯一热更新入口（dry_run=True，只读测试预检，绝不无条件 PUT /configs 覆盖）
+        ok, msg, _ = hot_reload_config(
+            config_path=cfg_file,
             api_url=url,
             secret=secret,
             default_node=self.settings.get("default_proxy_node", ""),
+            dry_run=True,
         )
-        self.status_var.set(("✅ " if ok else "⚠️ ") + msg)
+        self.status_var.set(("✅ 已保存设置：" if ok else "⚠️ 已保存设置：") + msg)
 
     # --- 表格过滤、排序与勾选 ---
 
@@ -4314,32 +5134,63 @@ class AppProxyManagerUI:
             self.refresh_table()
             self._after_selection_changed()
 
+    def tray_hot_reload(self) -> None:
+        """托盘右键「立即热更新到 FlClash」：显式使用与界面一致的 main_config_path 并走统一预检入口。"""
+        custom_cfg = (self.settings.get("main_config_path") or "").strip()
+        self.save_and_apply(silent=True, custom_config_path=custom_cfg)
+
     def save_and_apply(
-        self, silent: bool = False, *, proxy_all: bool | None = None
+        self,
+        silent: bool = False,
+        *,
+        proxy_all: bool | None = None,
+        custom_config_path: str | None = None,
     ) -> None:
         exes = [e for e in self.selected_keys.values() if e.lower() not in PROXY_SELF_EXES]
+        custom_cfg = (
+            (self.settings.get("main_config_path") or "").strip()
+            if custom_config_path is None
+            else custom_config_path.strip()
+        )
+        cfg_path = resolve_per_app_config_file(custom_cfg)
         try:
             save_selected_rules(RULES_FILE, exes)
-            updated_yaml = sync_per_app_config(exes, proxy_all=proxy_all)
+            updated_yaml, profile_sync_errors = sync_per_app_config(
+                exes,
+                config_path=cfg_path,
+                proxy_all=proxy_all,
+                strict_markers=bool(custom_cfg),
+            )
             fallback = APP_PROXY_FALLBACK.search(updated_yaml)
             self.proxy_all = fallback is not None and fallback["target"] == "Proxy"
             self.saved_keys = dict(self.selected_keys)
         except Exception as exc:
             if not silent:
                 messagebox.showerror("保存失败", f"无法写入配置文件:\n{exc}", parent=self.root)
+            else:
+                self.status_var.set(f"⚠️ 保存失败：{exc}")
             return
 
         self._update_save_button_state()
         self._update_proxy_mode_controls()
-        ok, msg = apply_per_app_config_live(
+
+        ok, msg, _ = hot_reload_config(
             updated_yaml,
+            config_path=cfg_path,
             api_url=self.settings.get("api_url", DEFAULT_API_URL),
             secret=self.settings.get("secret", ""),
             default_node=self.settings.get("default_proxy_node", ""),
+            confirm_callback=None if silent else self._confirm_preflight_mismatch,
         )
-        prefix = "✅" if ok else "⚠️"
+        prefix = "✅" if (ok and not profile_sync_errors) else "⚠️"
         mode = "全部应用代理" if self.proxy_all else "白名单代理"
-        self.status_var.set(f"{prefix} 已保存{mode}（白名单 {len(exes)} 项）；{msg}")
+        sync_warn = ""
+        if profile_sync_errors:
+            err_items = "、".join(f"{fname} ({reason})" for fname, reason in profile_sync_errors)
+            sync_warn = f"；profiles 同步失败: {err_items}"
+        self.status_var.set(
+            f"{prefix} 已保存{mode}（{cfg_path.name}，白名单 {len(exes)} 项）；{msg}{sync_warn}"
+        )
         self._start_env_poll()
 
     def _on_hide_min_toggle(self) -> None:

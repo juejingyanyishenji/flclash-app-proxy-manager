@@ -14,7 +14,8 @@
 - **白名单分应用代理 / 一键切换模式**：支持「白名单代理（仅勾选应用走代理）」与「全部应用代理」一键切换；内联写入 `PROCESS-NAME` 规则，避免 FlClash 的 `SAFE_PATHS` 沙盒路径限制。
 - **同目录子进程扫描**：针对 Electron、游戏启动器、IDE 后台服务（如 `language_server.exe`）等通过子进程联网的应用，支持右键一键查看并勾选同目录其他 `.exe`。
 - **防回环保护**：自动屏蔽 FlClash / Mihomo 内核进程被误加入白名单，防止流量回环死锁。
-- **一键热更新**：通过 FlClash (Mihomo) External Controller RESTful API（默认 `127.0.0.1:9090`）热加载配置，勾选修改即时生效；同时自动同步 FlClash 已导入的配置副本，重启不丢失。
+- **多主配置文件与链式代理支持**：支持在设置中选择任意主配置文件（默认 `flclash-per-app.yaml`，也支持链式落地配置如 `flclash-native-per-app.yaml`），自动识别 `# --- APP_PROXY_START/END ---` 与 `# --- NATIVE_APP_PROXY_START/END ---` 标记对，仅原地更新规则段，不触碰代理组、节点、`dialer-proxy`、`dns` 与 `tun`；手动指定主配置时缺标记将拒绝写入，保护原文件不被误改。
+- **一键热更新与结构预检保护**：通过 FlClash (Mihomo) External Controller RESTful API（默认 `127.0.0.1:9090`）热加载配置；热更新前自动通过 `GET /proxies` 校验代理组、节点、`Proxy` 成员列表及 `dialer-proxy` 链式结构（支持 block-style、flow-style 与 `proxy-providers`），不一致或 API 无法确认时自动拦截，防止误覆盖运行中配置；写入前自动在 `backups/` 目录生成带时间戳备份（按原文件名保留最近 5 份），并仅同步同标记且同结构的 FlClash `profiles/*.yaml` 副本。
 - **系统托盘与单实例守护**：
   - 点击右上角 `×` 隐藏到系统托盘后台运行（首次弹窗提示），最小化 `—` 正常缩入任务栏（也可勾选「最小化隐藏任务栏图标」）；
   - 托盘单击/双击恢复主窗口，右键菜单支持「显示主窗口 / 立即热更新到 FlClash / 退出」；
@@ -36,12 +37,13 @@
 
 仓库仅提供脱敏示例配置，不含任何真实节点或密钥：
 
-1. 将 [flclash-per-app.example.yaml](flclash-per-app.example.yaml) 复制为 `flclash-per-app.yaml`，将 `example.com`、`YOUR_UUID`、`YOUR_PASSWORD` 等占位符替换为你的实际节点信息。
+1. 将 [flclash-per-app.example.yaml](flclash-per-app.example.yaml) 复制为 `flclash-per-app.yaml`（如需使用链式落地配置，可参考 [flclash-native-per-app.example.yaml](flclash-native-per-app.example.yaml)），将 `example.com`、`YOUR_UUID`、`YOUR_PASSWORD` 等占位符替换为你的实际节点信息。
 2. （可选）将 [app_proxy_settings.example.json](app_proxy_settings.example.json) 复制为 `app_proxy_settings.json` 自定义界面设置：
    - `api_url`：FlClash 外部控制地址，默认 `http://127.0.0.1:9090`
    - `secret`：外部控制鉴权密钥，未设置时留空 `""`
    - `default_proxy_node`：热更新后默认选中的出口节点名（留空则自动优先选择 `Fallback` 或第一个可用非直连节点）
-   - `auto_apply`：是否开启「勾选即热更新」
+   - `main_config_path`：自定义主配置文件路径（留空则沿用默认 `flclash-per-app.yaml`；手动指定时启用缺标记拒绝写入保护）
+   - `auto_apply`：是否开启「勾选即热更新」（预检不通过时静默拦截，仅保存本地文件）
    - `hide_on_minimize`：是否开启「最小化隐藏任务栏图标」（默认 `false`）
 
 ## 运行方式（源码运行）

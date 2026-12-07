@@ -3,8 +3,9 @@
   "api_url": "http://127.0.0.1:9090",
   "secret": "",
   "default_proxy_node": "",
+  "main_config_path": "",
   "auto_apply": false,
   "hide_on_minimize": false,
   "geometry": "1120x700",
-  "api_geometry": "460x320"
+  "api_geometry": "540x470"
 }
