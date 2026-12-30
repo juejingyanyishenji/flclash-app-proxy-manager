@@ -38,7 +38,7 @@ import win32con
 import win32gui
 import win32ui
 
-APP_VERSION = "v1.1.0"
+APP_VERSION = "v1.1.2"
 BASE_DIR = (
     Path(sys.executable).resolve().parent
     if getattr(sys, "frozen", False)
@@ -80,17 +80,302 @@ def resolve_per_app_config_file(custom_path: str = "") -> Path:
     return LEGACY_PER_APP_CONFIG_FILE
 
 
-def discover_local_config_candidates() -> list[str]:
-    """发现程序目录下可供选择的本地 YAML 主配置文件（排除 proxy-apps.yaml 与备份文件）。"""
+def _norm_path_key(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    try:
+        return str(Path(s).resolve()).lower()
+    except Exception:
+        return s.lower()
+
+
+def discover_local_config_candidates(
+    extra_history: list[str] | None = None,
+    hidden_paths: list[str] | None = None,
+    *,
+    include_hidden: bool = False,
+) -> list[str]:
+    """发现程序目录及历史记录中可供选择的本地 YAML 主配置文件（排除 proxy-apps.yaml、示例与备份文件）。"""
+    hidden_keys = set() if include_hidden else {_norm_path_key(x) for x in (hidden_paths or []) if x}
+    seen_keys: set[str] = set()
     candidates: list[str] = []
-    if not BASE_DIR.is_dir():
-        return candidates
-    for p in sorted(BASE_DIR.glob("*.yaml"), key=lambda x: x.name.lower()):
-        low = p.name.lower()
-        if low == RULES_FILE.name.lower() or ".appproxy.bak-" in low or ".bak-" in low:
-            continue
-        candidates.append(str(p))
+
+    def _try_add(raw_path: str) -> None:
+        s = (raw_path or "").strip()
+        if not s:
+            return
+        k = _norm_path_key(s)
+        if not k or k in seen_keys or k in hidden_keys:
+            return
+        seen_keys.add(k)
+        candidates.append(s)
+
+    for p in (extra_history or []):
+        _try_add(p)
+
+    if BASE_DIR.is_dir():
+        for p in sorted(BASE_DIR.glob("*.yaml"), key=lambda x: x.name.lower()):
+            low = p.name.lower()
+            if (
+                low == RULES_FILE.name.lower()
+                or low.endswith(".example.yaml")
+                or ".appproxy.bak-" in low
+                or ".bak-" in low
+            ):
+                continue
+            _try_add(str(p))
     return candidates
+
+
+def auto_detect_matching_config(
+    api_url: str = DEFAULT_API_URL,
+    secret: str = "",
+    extra_paths: list[str] | None = None,
+) -> tuple[Path | None, str]:
+    """根据当前 FlClash 实时 /proxies 结构，在本地与历史 YAML 中自动识别匹配的主配置文件。"""
+    code, data, err = _api_request(api_url, "/proxies", secret=secret, timeout=2.5)
+    if code != 200 or not isinstance(data, dict) or not isinstance(data.get("proxies"), dict):
+        detail = (
+            "需要 Secret 鉴权"
+            if code == 401
+            else (err or (f"HTTP {code}" if code else "无法连接 API 或超时"))
+        )
+        return None, f"无法连接 FlClash API（{detail}）"
+
+    # 收集所有待检测目录：程序目录 + 历史/当前路径所在目录
+    scan_paths: list[Path] = []
+    seen_keys: set[str] = set()
+
+    def _add_file(p: Path) -> None:
+        if not p.is_file():
+            return
+        low = p.name.lower()
+        if (
+            low == RULES_FILE.name.lower()
+            or low.endswith(".example.yaml")
+            or ".appproxy.bak-" in low
+            or ".bak-" in low
+        ):
+            return
+        k = _norm_path_key(str(p))
+        if k not in seen_keys:
+            seen_keys.add(k)
+            scan_paths.append(p)
+
+    search_dirs: list[Path] = [BASE_DIR]
+    for raw in (extra_paths or []):
+        s = (raw or "").strip()
+        if not s:
+            continue
+        p = Path(s)
+        _add_file(p)
+        if p.parent.is_dir() and p.parent not in search_dirs:
+            search_dirs.append(p.parent)
+
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.yaml"), key=lambda x: x.name.lower()):
+            _add_file(p)
+
+    # 先解析实时签名
+    live_map: dict = data["proxies"]
+    live_groups: set[str] = set()
+    live_nodes: set[str] = set()
+    live_provider_nodes: set[str] = set()
+    live_dialer: dict[str, str] = {}
+    live_proxy_members: list[str] = []
+    for name, obj in live_map.items():
+        if name in BUILTIN_PROXY_NAMES or not isinstance(obj, dict):
+            continue
+        ptype = str(obj.get("type") or "")
+        if isinstance(obj.get("all"), list) or ptype in PROXY_GROUP_TYPES:
+            live_groups.add(name)
+            if name == "Proxy":
+                live_proxy_members = [str(x) for x in (obj.get("all") or [])]
+        else:
+            live_nodes.add(name)
+            if str(obj.get("provider-name") or "").strip():
+                live_provider_nodes.add(name)
+            dp = str(obj.get("dialer-proxy") or "").strip()
+            if dp:
+                live_dialer[name] = dp
+
+    if not live_groups and not live_nodes:
+        return None, "FlClash 实时 /proxies 未返回有效代理组或节点"
+
+    matches: list[tuple[bool, float, Path]] = []
+    for p in scan_paths:
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        target = extract_yaml_proxy_signature(text)
+        if not target["group_names"] and not target["proxy_names"]:
+            continue
+        comp_nodes = (live_nodes - live_provider_nodes) if target["has_proxy_providers"] else live_nodes
+        comp_dialer = (
+            {k: v for k, v in live_dialer.items() if k not in live_provider_nodes}
+            if target["has_proxy_providers"]
+            else live_dialer
+        )
+        if target["group_names"] != live_groups:
+            continue
+        if target["proxy_names"] != comp_nodes:
+            continue
+        if target["proxy_group_uses_provider"]:
+            if any(m not in live_proxy_members for m in target["proxy_group_members"]):
+                continue
+        elif target["proxy_group_members"] != live_proxy_members:
+            continue
+        if target["dialer_proxies"] != comp_dialer:
+            continue
+        has_marker = _find_marker_pair(text) is not None
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        matches.append((has_marker, mtime, p))
+
+    if not matches:
+        return None, "未找到与当前 FlClash 运行结构一致的本地配置文件（可点「浏览...」手动选择）"
+
+    matches.sort(key=lambda item: (1 if item[0] else 0, item[1]), reverse=True)
+    best_has_marker, _, best_path = matches[0]
+    suffix = "" if best_has_marker else "（提醒：该文件缺少规则段标记）"
+    if len(matches) > 1:
+        return best_path, f"已自动识别：{best_path.name}（共匹配 {len(matches)} 份，已选最新）{suffix}"
+    return best_path, f"已自动识别：{best_path.name}{suffix}"
+
+
+def bind_text_context_menu(widget: tk.Widget, get_palette: callable) -> None:
+    """为 tk.Entry 绑定无叠影的自定义深浅色右键编辑菜单（剪切/复制/粘贴/全选/清空）与 Ctrl+A 全选。"""
+
+    def _select_all(_event: tk.Event | None = None) -> str:
+        try:
+            widget.focus_set()
+            widget.select_range(0, tk.END)
+            widget.icursor(tk.END)
+        except Exception:
+            pass
+        return "break"
+
+    def _popup(event: tk.Event) -> str:
+        p = get_palette()
+        try:
+            has_sel = bool(widget.selection_present())
+        except Exception:
+            has_sel = False
+        try:
+            has_text = bool(widget.get())
+        except Exception:
+            has_text = False
+        try:
+            has_clip = bool(widget.clipboard_get())
+        except Exception:
+            has_clip = False
+
+        widget.focus_set()
+
+        # 关闭同窗口内上一次打开的自定义右键菜单
+        top = widget.winfo_toplevel()
+        old_menu = getattr(top, "_custom_text_menu", None)
+        if old_menu is not None:
+            try:
+                old_menu.destroy()
+            except Exception:
+                pass
+
+        menu = tk.Toplevel(top)
+        top._custom_text_menu = menu
+        menu.overrideredirect(True)
+        menu.attributes("-topmost", True)
+        menu.configure(bg=p["border"])
+
+        box = tk.Frame(menu, bg=p["surface"], padx=4, pady=4)
+        box.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
+
+        def _close(_e: tk.Event | None = None) -> None:
+            try:
+                menu.destroy()
+            except Exception:
+                pass
+            if getattr(top, "_custom_text_menu", None) is menu:
+                top._custom_text_menu = None
+
+        def _run(action: callable) -> None:
+            _close()
+            try:
+                widget.focus_set()
+                action()
+            except Exception:
+                pass
+
+        items: list[tuple[str, str, bool, callable] | None] = [
+            ("剪切", "Ctrl+X", has_sel, lambda: widget.event_generate("<<Cut>>")),
+            ("复制", "Ctrl+C", has_sel, lambda: widget.event_generate("<<Copy>>")),
+            ("粘贴", "Ctrl+V", has_clip, lambda: widget.event_generate("<<Paste>>")),
+            None,
+            ("全选", "Ctrl+A", has_text, _select_all),
+            ("清空", "", has_text, lambda: widget.delete(0, tk.END)),
+        ]
+
+        for spec in items:
+            if spec is None:
+                tk.Frame(box, bg=p["border"], height=1).pack(fill=tk.X, padx=6, pady=4)
+                continue
+            label_txt, shortcut_txt, enabled, cb = spec
+            row = tk.Frame(box, bg=p["surface"], padx=10, pady=5, cursor="hand2" if enabled else "arrow")
+            row.pack(fill=tk.X)
+            fg_main = p["text"] if enabled else p["muted"]
+            lbl = tk.Label(
+                row,
+                text=label_txt,
+                font=("Microsoft YaHei UI", 9),
+                fg=fg_main,
+                bg=p["surface"],
+                anchor="w",
+                width=6,
+            )
+            lbl.pack(side=tk.LEFT)
+            sc = tk.Label(
+                row,
+                text=shortcut_txt,
+                font=("Consolas", 8),
+                fg=p["muted"],
+                bg=p["surface"],
+                anchor="e",
+                width=7,
+            )
+            sc.pack(side=tk.RIGHT, padx=(10, 0))
+            if enabled:
+                def _enter(_e: tk.Event, r=row, l=lbl, s=sc) -> None:
+                    r.configure(bg=p["accent"])
+                    l.configure(bg=p["accent"], fg="#FFFFFF")
+                    s.configure(bg=p["accent"], fg="#E2E8F0")
+
+                def _leave(_e: tk.Event, r=row, l=lbl, s=sc) -> None:
+                    r.configure(bg=p["surface"])
+                    l.configure(bg=p["surface"], fg=p["text"])
+                    s.configure(bg=p["surface"], fg=p["muted"])
+
+                for w in (row, lbl, sc):
+                    w.bind("<Enter>", _enter)
+                    w.bind("<Leave>", _leave)
+                    w.bind("<ButtonRelease-1>", lambda _e, fn=cb: _run(fn))
+
+        menu.update_idletasks()
+        menu.geometry(f"+{event.x_root}+{event.y_root}")
+        menu.bind("<Escape>", _close)
+        menu.bind("<FocusOut>", _close)
+        menu.focus_force()
+        top.bind("<Button-1>", lambda e: _close() if e.widget is not menu else None, add="+")
+        return "break"
+
+    widget.bind("<Button-3>", _popup, add="+")
+    widget.bind("<Control-a>", _select_all, add="+")
+    widget.bind("<Control-A>", _select_all, add="+")
 
 # 常见 Windows 系统底层噪声进程，默认过滤以保持列表清爽
 SYSTEM_NOISE_EXES = {
@@ -314,10 +599,12 @@ def load_ui_settings() -> dict:
         "secret": "",
         "default_proxy_node": "",
         "main_config_path": "",
+        "config_history": [],
+        "hidden_config_paths": [],
         "auto_apply": False,
         "hide_on_minimize": False,
         "geometry": "1120x700",
-        "api_geometry": "540x470",
+        "api_geometry": "560x580",
     }
     if not SETTINGS_FILE.exists():
         return defaults
@@ -327,6 +614,10 @@ def load_ui_settings() -> dict:
             defaults.update({k: v for k, v in data.items() if k in defaults})
     except Exception:
         pass
+    if not isinstance(defaults.get("config_history"), list):
+        defaults["config_history"] = []
+    if not isinstance(defaults.get("hidden_config_paths"), list):
+        defaults["hidden_config_paths"] = []
     return defaults
 
 
@@ -1039,6 +1330,63 @@ def apply_per_app_config_live(
     )
 
 
+def close_stale_connections(
+    api_url: str = DEFAULT_API_URL,
+    secret: str = "",
+    *,
+    target_processes: set[str] | None = None,
+    exclude_processes: set[str] | None = None,
+    current_whitelist: set[str] | None = None,
+    proxy_all: bool | None = None,
+) -> int:
+    """热更新成功后，精准断开本次变更进程（或规则已失效）的旧活跃连接，使切换即时生效而不影响其他软件。"""
+    targets = {p.lower() for p in (target_processes or set())}
+    excludes = {p.lower() for p in exclude_processes} if exclude_processes is not None else None
+    wl = {p.lower() for p in current_whitelist} if current_whitelist is not None else None
+
+    if not targets and excludes is None and wl is None:
+        return 0
+
+    code, data, _ = _api_request(api_url, "/connections", secret=secret, timeout=1.5)
+    if code != 200 or not isinstance(data, dict):
+        return 0
+
+    ids_to_close: list[str] = []
+    for conn in data.get("connections") or []:
+        cid = str(conn.get("id") or "").strip()
+        if not cid:
+            continue
+        meta = conn.get("metadata") or {}
+        proc = str(meta.get("process") or "").strip().lower()
+        if not proc or proc in PROXY_SELF_EXES:
+            continue
+
+        should_close = False
+        if proc in targets:
+            should_close = True
+        elif excludes is not None and proc not in excludes:
+            should_close = True
+        elif wl is not None and proxy_all is False:
+            rule = str(conn.get("rule") or "")
+            chains = [str(c) for c in (conn.get("chains") or [])]
+            if proc not in wl and rule == "ProcessName" and "Proxy" in chains:
+                should_close = True
+            elif proc in wl and rule == "Match" and "DIRECT" in chains:
+                should_close = True
+
+        if should_close:
+            ids_to_close.append(cid)
+
+    closed = 0
+    for cid in ids_to_close:
+        d_code, _, _ = _api_request(
+            api_url, f"/connections/{cid}", method="DELETE", secret=secret, timeout=1.0
+        )
+        if 200 <= d_code < 300:
+            closed += 1
+    return closed
+
+
 def hot_reload_config(
     yaml_text: str | None = None,
     *,
@@ -1049,6 +1397,10 @@ def hot_reload_config(
     default_node: str = "",
     confirm_callback: callable | None = None,
     dry_run: bool = False,
+    close_processes: set[str] | None = None,
+    close_non_whitelist: set[str] | None = None,
+    current_whitelist: set[str] | None = None,
+    proxy_all: bool | None = None,
 ) -> tuple[bool, str, str]:
     """唯一热更新入口：强制先执行只读结构预检，保存、托盘、设置弹窗、auto_apply 均统一走此函数。
 
@@ -1083,6 +1435,17 @@ def hot_reload_config(
         secret=secret,
         default_node=default_node,
     )
+    if ok:
+        closed = close_stale_connections(
+            api_url=api_url,
+            secret=secret,
+            target_processes=close_processes,
+            exclude_processes=close_non_whitelist,
+            current_whitelist=current_whitelist,
+            proxy_all=proxy_all,
+        )
+        if closed > 0:
+            msg = f"{msg}，已自动断开 {closed} 条旧连接"
     return ok, msg, pf_status
 
 
@@ -3059,7 +3422,7 @@ class SiblingExeDialog(tk.Toplevel):
 
 
 class ApiSettingsDialog(tk.Toplevel):
-    """配置主配置文件路径与 Mihomo External Controller API 地址与密钥。"""
+    """配置主配置文件路径、历史记录管理与 Mihomo External Controller API 地址与密钥。"""
 
     def __init__(
         self,
@@ -3072,11 +3435,17 @@ class ApiSettingsDialog(tk.Toplevel):
         on_save: callable,
         geometry: str,
         on_resize_saved: callable,
+        config_history: list[str] | None = None,
+        hidden_config_paths: list[str] | None = None,
+        on_history_changed: callable | None = None,
     ) -> None:
         super().__init__(parent)
         self.pal = THEMES[theme_name]
         self.on_save = on_save
         self.on_resize_saved = on_resize_saved
+        self.on_history_changed = on_history_changed
+        self.config_history: list[str] = list(config_history or [])
+        self.hidden_config_paths: list[str] = list(hidden_config_paths or [])
 
         self.withdraw()
         self.title("FlClash 主配置与热更新 API 设置")
@@ -3100,13 +3469,13 @@ class ApiSettingsDialog(tk.Toplevel):
         ).pack(anchor="w")
 
         cfg_hint = (
-            "留空则沿用默认 flclash-per-app.yaml。手动指定主配置时，仅替换成对标记"
-            "（APP_PROXY_START/END 或 NATIVE_APP_PROXY_START/END）间的规则，缺标记将拒绝写入。"
+            "留空则沿用默认 flclash-per-app.yaml。可点「自动识别」按 FlClash 当前运行结构匹配本地配置。"
+            "手动指定主配置时，缺成对规则段标记将拒绝写入。"
         )
         cfg_hint_label = tk.Label(
             card,
             text=cfg_hint,
-            wraplength=360,
+            wraplength=480,
             justify="left",
             font=("Microsoft YaHei UI", 8),
             fg=self.pal["muted"],
@@ -3116,42 +3485,123 @@ class ApiSettingsDialog(tk.Toplevel):
         wrapped_labels.append(cfg_hint_label)
 
         cfg_row = tk.Frame(card, bg=self.pal["surface"])
-        cfg_row.pack(fill=tk.X, pady=(0, 12))
+        cfg_row.pack(fill=tk.X, pady=(0, 8))
         self.config_var = tk.StringVar(value=main_config_path)
-        candidates = [""] + discover_local_config_candidates()
-        if main_config_path and main_config_path not in candidates:
-            candidates.append(main_config_path)
-        self.config_combo = ttk.Combobox(
+        self.config_entry = tk.Entry(
             cfg_row,
             textvariable=self.config_var,
-            values=candidates,
+            bg=self.pal["input_bg"],
+            fg=self.pal["text"],
+            insertbackground=self.pal["text"],
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=self.pal["border"],
             font=("Consolas", 9),
         )
-        self.config_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=2)
+        self.config_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4)
+        bind_text_context_menu(self.config_entry, lambda: self.pal)
+
+        cfg_btn_row = tk.Frame(card, bg=self.pal["surface"])
+        cfg_btn_row.pack(fill=tk.X, pady=(0, 6))
         tk.Button(
-            cfg_row,
+            cfg_btn_row,
+            text="自动识别",
+            command=self._auto_detect_config,
+            bg=self.pal["accent"],
+            fg=self.pal["accent_text"],
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            cfg_btn_row,
             text="浏览...",
             command=self._browse_config,
             bg=self.pal["pill_bg"],
             fg=self.pal["text"],
             relief=tk.FLAT,
-            padx=10,
-            pady=3,
+            padx=12,
+            pady=4,
             cursor="hand2",
             font=("Microsoft YaHei UI", 8),
-        ).pack(side=tk.LEFT, padx=(6, 0))
+        ).pack(side=tk.LEFT, padx=(8, 0))
         tk.Button(
-            cfg_row,
+            cfg_btn_row,
             text="恢复默认",
-            command=lambda: self.config_var.set(""),
+            command=lambda: self._set_config_path("", "已恢复为默认路径（留空）"),
             bg=self.pal["pill_bg"],
             fg=self.pal["text"],
             relief=tk.FLAT,
-            padx=8,
-            pady=3,
+            padx=10,
+            pady=4,
             cursor="hand2",
             font=("Microsoft YaHei UI", 8),
-        ).pack(side=tk.LEFT, padx=(4, 0))
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        self.detect_status_var = tk.StringVar(value="")
+        self.detect_status_lbl = tk.Label(
+            card,
+            textvariable=self.detect_status_var,
+            wraplength=480,
+            justify="left",
+            font=("Microsoft YaHei UI", 8),
+            fg=self.pal["muted"],
+            bg=self.pal["surface"],
+        )
+        self.detect_status_lbl.pack(anchor="w", pady=(0, 6))
+        wrapped_labels.append(self.detect_status_lbl)
+
+        tk.Label(
+            card,
+            text="历史 / 可选配置（点击选用，点 ✕ 移除记录，不删磁盘文件）：",
+            font=("Microsoft YaHei UI", 8),
+            fg=self.pal["text_secondary"],
+            bg=self.pal["surface"],
+        ).pack(anchor="w", pady=(0, 4))
+
+        self.history_wrap = tk.Frame(
+            card,
+            bg=self.pal["input_bg"],
+            highlightthickness=1,
+            highlightbackground=self.pal["border"],
+            height=138,
+        )
+        self.history_wrap.pack(fill=tk.X, pady=(0, 12))
+        self.history_wrap.pack_propagate(False)
+
+        self.history_canvas = tk.Canvas(
+            self.history_wrap,
+            bg=self.pal["input_bg"],
+            highlightthickness=0,
+            bd=0,
+        )
+        self.history_sb = ThinScrollbar(
+            self.history_wrap, command=self.history_canvas.yview, dpi_scale=1.0
+        )
+        self.history_sb.apply_palette(self.pal)
+        self.history_inner = tk.Frame(self.history_canvas, bg=self.pal["input_bg"])
+        self.history_win_id = self.history_canvas.create_window(
+            (0, 0), window=self.history_inner, anchor="nw"
+        )
+        self.history_canvas.configure(yscrollcommand=self.history_sb.set)
+        self.history_sb.pack(side=tk.RIGHT, fill=tk.Y, padx=(2, 0))
+        self.history_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.history_inner.bind(
+            "<Configure>",
+            lambda _e: self.history_canvas.configure(
+                scrollregion=self.history_canvas.bbox("all") or (0, 0, 0, 0)
+            ),
+        )
+        self.history_canvas.bind(
+            "<Configure>",
+            lambda e: self.history_canvas.itemconfigure(self.history_win_id, width=e.width),
+        )
+        self.history_canvas.bind(
+            "<MouseWheel>",
+            lambda e: _smooth_scroll_canvas(self.history_canvas, e.delta, px_per_notch=40),
+        )
 
         tk.Label(
             card,
@@ -3165,13 +3615,13 @@ class ApiSettingsDialog(tk.Toplevel):
         hint_label = tk.Label(
             card,
             text=hint,
-            wraplength=360,
+            wraplength=480,
             justify="left",
             font=("Microsoft YaHei UI", 8),
             fg=self.pal["muted"],
             bg=self.pal["surface"],
         )
-        hint_label.pack(anchor="w", pady=(4, 10))
+        hint_label.pack(anchor="w", pady=(4, 8))
         wrapped_labels.append(hint_label)
 
         tk.Label(
@@ -3190,6 +3640,7 @@ class ApiSettingsDialog(tk.Toplevel):
             font=("Consolas", 10),
         )
         url_entry.pack(fill=tk.X, pady=(3, 10), ipady=4)
+        bind_text_context_menu(url_entry, lambda: self.pal)
 
         tk.Label(
             card,
@@ -3211,12 +3662,13 @@ class ApiSettingsDialog(tk.Toplevel):
             font=("Consolas", 10),
         )
         sec_entry.pack(fill=tk.X, pady=(3, 8), ipady=4)
+        bind_text_context_menu(sec_entry, lambda: self.pal)
 
         if detected_controller:
             controller_label = tk.Label(
                 card,
                 text=f"当前 FlClash 检测到的控制器地址: {detected_controller}",
-                wraplength=360,
+                wraplength=480,
                 justify=tk.LEFT,
                 font=("Microsoft YaHei UI", 8),
                 fg=self.pal["accent"],
@@ -3250,8 +3702,10 @@ class ApiSettingsDialog(tk.Toplevel):
             font=("Microsoft YaHei UI", 9, "bold"),
         ).pack(side=tk.RIGHT)
 
+        self._render_history_list()
+
         self.update_idletasks()
-        self.minsize(420, self.winfo_reqheight())
+        self.minsize(480, max(520, self.winfo_reqheight()))
         self.geometry(geometry)
 
         def wrap_to_card(event: tk.Event) -> None:
@@ -3262,6 +3716,151 @@ class ApiSettingsDialog(tk.Toplevel):
         self.deiconify()
         apply_dwm_dark_titlebar(self, theme_name == "dark")
         self.grab_set()
+
+    def _build_candidates(self) -> list[str]:
+        items = discover_local_config_candidates(
+            extra_history=self.config_history,
+            hidden_paths=self.hidden_config_paths,
+        )
+        cur = self.config_var.get().strip() if hasattr(self, "config_var") else ""
+        if cur:
+            ck = _norm_path_key(cur)
+            if ck and all(_norm_path_key(x) != ck for x in items):
+                items.insert(0, cur)
+        return [""] + items
+
+    def _emit_history_changed(self) -> None:
+        self._render_history_list()
+        if self.on_history_changed is not None:
+            self.on_history_changed(list(self.config_history), list(self.hidden_config_paths))
+
+    def _remember_path(self, raw_path: str) -> None:
+        s = (raw_path or "").strip()
+        if not s:
+            return
+        k = _norm_path_key(s)
+        self.config_history = [s] + [x for x in self.config_history if _norm_path_key(x) != k]
+        self.hidden_config_paths = [
+            x for x in self.hidden_config_paths if _norm_path_key(x) != k
+        ]
+        self.config_history = self.config_history[:20]
+
+    def _set_config_path(self, raw_path: str, status_msg: str = "", ok: bool | None = None) -> None:
+        self.config_var.set(raw_path)
+        if raw_path.strip():
+            self._remember_path(raw_path)
+            self._emit_history_changed()
+        if status_msg:
+            color = (
+                self.pal["success"]
+                if ok is True
+                else (self.pal["warning"] if ok is False else self.pal["muted"])
+            )
+            self.detect_status_lbl.configure(fg=color)
+            self.detect_status_var.set(status_msg)
+
+    def _remove_history_path(self, raw_path: str) -> None:
+        s = (raw_path or "").strip()
+        if not s:
+            self.detect_status_lbl.configure(fg=self.pal["warning"])
+            self.detect_status_var.set("当前路径为空，没有可移除的历史记录")
+            return
+        k = _norm_path_key(s)
+        self.config_history = [x for x in self.config_history if _norm_path_key(x) != k]
+        if all(_norm_path_key(x) != k for x in self.hidden_config_paths):
+            self.hidden_config_paths.append(s)
+        if _norm_path_key(self.config_var.get()) == k:
+            self.config_var.set("")
+        self._emit_history_changed()
+        self.detect_status_lbl.configure(fg=self.pal["muted"])
+        self.detect_status_var.set(f"已从历史列表中移除：{Path(s).name}（未删除磁盘文件）")
+
+    def _render_history_list(self) -> None:
+        for w in self.history_inner.winfo_children():
+            w.destroy()
+        p = self.pal
+        items = [x for x in self._build_candidates() if x]
+        if not items:
+            tk.Label(
+                self.history_inner,
+                text="暂无可选历史配置，可点「自动识别」或「浏览...」添加",
+                font=("Microsoft YaHei UI", 8),
+                fg=p["muted"],
+                bg=p["input_bg"],
+                pady=18,
+            ).pack(fill=tk.X)
+            return
+
+        cur_key = _norm_path_key(self.config_var.get())
+        for path_str in items:
+            is_cur = _norm_path_key(path_str) == cur_key
+            row_bg = p["checked_row"] if is_cur else p["input_bg"]
+            row = tk.Frame(self.history_inner, bg=row_bg, padx=8, pady=4)
+            row.pack(fill=tk.X, pady=(0, 1))
+
+            text_box = tk.Frame(row, bg=row_bg, cursor="hand2")
+            text_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            name_lbl = tk.Label(
+                text_box,
+                text=Path(path_str).name,
+                font=("Microsoft YaHei UI", 8, "bold"),
+                fg=p["accent"] if is_cur else p["text"],
+                bg=row_bg,
+                anchor="w",
+                cursor="hand2",
+            )
+            name_lbl.pack(fill=tk.X)
+            path_lbl = tk.Label(
+                text_box,
+                text=path_str,
+                font=("Consolas", 7),
+                fg=p["muted"],
+                bg=row_bg,
+                anchor="w",
+                cursor="hand2",
+            )
+            path_lbl.pack(fill=tk.X)
+
+            del_btn = tk.Label(
+                row,
+                text="✕",
+                bg=row_bg,
+                fg=p["muted"],
+                padx=7,
+                pady=2,
+                cursor="hand2",
+                font=("Microsoft YaHei UI", 8, "bold"),
+            )
+            del_btn.pack(side=tk.RIGHT, padx=(6, 0))
+            del_btn.bind("<ButtonRelease-1>", lambda _e, ps=path_str: self._remove_history_path(ps))
+            del_btn.bind(
+                "<Enter>",
+                lambda _e, b=del_btn: b.configure(bg=p["danger_bg"], fg=p["danger"]),
+            )
+            del_btn.bind(
+                "<Leave>",
+                lambda _e, b=del_btn, bg=row_bg: b.configure(bg=bg, fg=p["muted"]),
+            )
+
+            def _select(_e: tk.Event, ps: str = path_str) -> None:
+                self._set_config_path(ps, f"已选中：{Path(ps).name}", ok=None)
+
+            for w_item in (text_box, name_lbl, path_lbl):
+                w_item.bind("<ButtonRelease-1>", _select)
+
+    def _auto_detect_config(self) -> None:
+        url = self.url_var.get().strip() or DEFAULT_API_URL
+        if not url.startswith(("http://", "https://")):
+            url = "http://" + url
+        secret = self.secret_var.get().strip()
+        extra = [self.config_var.get().strip()] + self.config_history + self.hidden_config_paths
+        found, msg = auto_detect_matching_config(api_url=url, secret=secret, extra_paths=extra)
+        if found is not None:
+            self._set_config_path(str(found), f"✅ {msg}", ok=True)
+        else:
+            self.detect_status_lbl.configure(fg=self.pal["warning"])
+            self.detect_status_var.set(f"⚠️ {msg}")
 
     def _browse_config(self) -> None:
         initial_dir = str(BASE_DIR)
@@ -3277,7 +3876,7 @@ class ApiSettingsDialog(tk.Toplevel):
             filetypes=[("YAML 配置文件", "*.yaml;*.yml"), ("所有文件", "*.*")],
         )
         if file_path:
-            self.config_var.set(file_path)
+            self._set_config_path(file_path, f"已选择：{Path(file_path).name}", ok=None)
 
     def _close(self) -> None:
         self.on_resize_saved(f"{self.winfo_width()}x{self.winfo_height()}")
@@ -3287,7 +3886,11 @@ class ApiSettingsDialog(tk.Toplevel):
         url = self.url_var.get().strip() or DEFAULT_API_URL
         if not url.startswith(("http://", "https://")):
             url = "http://" + url
-        self.on_save(url, self.secret_var.get().strip(), self.config_var.get().strip())
+        cfg_val = self.config_var.get().strip()
+        if cfg_val:
+            self._remember_path(cfg_val)
+        self._emit_history_changed()
+        self.on_save(url, self.secret_var.get().strip(), cfg_val)
         self._close()
 
 
@@ -3832,6 +4435,7 @@ class AppProxyManagerUI:
             font=("Microsoft YaHei UI", 9),
         )
         self.search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        bind_text_context_menu(self.search_entry, lambda: self.pal)
 
         self.search_placeholder = tk.Label(
             self.search_entry,
@@ -3973,6 +4577,7 @@ class AppProxyManagerUI:
         )
         self.manual_entry.pack(fill=tk.X, expand=True)
         self.manual_entry.bind("<Return>", lambda _e: self.add_manual_exe())
+        bind_text_context_menu(self.manual_entry, lambda: self.pal)
 
         self.manual_placeholder = tk.Label(
             self.manual_entry,
@@ -4528,7 +5133,15 @@ class AppProxyManagerUI:
             on_save=self._on_api_settings_saved,
             geometry=self.settings["api_geometry"],
             on_resize_saved=self._save_api_geometry,
+            config_history=self.settings.get("config_history", []),
+            hidden_config_paths=self.settings.get("hidden_config_paths", []),
+            on_history_changed=self._save_config_history,
         )
+
+    def _save_config_history(self, history: list[str], hidden: list[str]) -> None:
+        self.settings["config_history"] = history
+        self.settings["hidden_config_paths"] = hidden
+        save_ui_settings(self.settings)
 
     def _save_api_geometry(self, geometry: str) -> None:
         self.settings["api_geometry"] = geometry
@@ -5146,6 +5759,8 @@ class AppProxyManagerUI:
         proxy_all: bool | None = None,
         custom_config_path: str | None = None,
     ) -> None:
+        prev_saved_keys = set(self.saved_keys.keys())
+        prev_proxy_all = self.proxy_all
         exes = [e for e in self.selected_keys.values() if e.lower() not in PROXY_SELF_EXES]
         custom_cfg = (
             (self.settings.get("main_config_path") or "").strip()
@@ -5171,6 +5786,10 @@ class AppProxyManagerUI:
                 self.status_var.set(f"⚠️ 保存失败：{exc}")
             return
 
+        new_saved_keys = set(self.selected_keys.keys())
+        changed_exes = prev_saved_keys ^ new_saved_keys
+        mode_changed = self.proxy_all != prev_proxy_all
+
         self._update_save_button_state()
         self._update_proxy_mode_controls()
 
@@ -5181,6 +5800,10 @@ class AppProxyManagerUI:
             secret=self.settings.get("secret", ""),
             default_node=self.settings.get("default_proxy_node", ""),
             confirm_callback=None if silent else self._confirm_preflight_mismatch,
+            close_processes=changed_exes,
+            close_non_whitelist=new_saved_keys if mode_changed else None,
+            current_whitelist=new_saved_keys,
+            proxy_all=self.proxy_all,
         )
         prefix = "✅" if (ok and not profile_sync_errors) else "⚠️"
         mode = "全部应用代理" if self.proxy_all else "白名单代理"
